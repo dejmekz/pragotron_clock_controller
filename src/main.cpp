@@ -3,6 +3,15 @@
 
 #define DS3231_I2C_ADDRESS 0x68
 
+// Alarm 2 minutes register, unused as an alarm (alarm interrupts stay
+// disabled). It is battery-backed, so it keeps the motor polarity across
+// power cuts and resets: the movement only advances on alternating pulses.
+const byte DS3231_REG_POLARITY = 0x0B;
+
+// I2C transaction timeout. Motor switching noise can lock up the bus; without
+// a timeout the loop would hang, possibly with a coil left energised.
+const uint32_t I2C_TIMEOUT_US = 3000;
+
 // Pin definitions
 const uint8_t PIN_MOTOR_A  =  3; // motor coil A
 const uint8_t PIN_MOTOR_B  = 12; // motor coil B
@@ -186,6 +195,14 @@ void update_pulse()
 
 bool pulse_busy() { return pulse_state != IDLE; }
 
+// Pulse with the next polarity and persist the one after it.
+void fire_pulse(bool with_pause)
+{
+  start_pulse(polarity, with_pause);
+  polarity = !polarity;
+  writeDS3231reg(DS3231_REG_POLARITY, polarity ? 1 : 0);
+}
+
 // ── Non-blocking per-second blink ───────────────────────────────────────────
 
 bool          blink_active = false;
@@ -212,6 +229,7 @@ void update_blink()
 void setup()
 {
   Wire.begin();
+  Wire.setWireTimeout(I2C_TIMEOUT_US, true);
   pinMode(PIN_MOTOR_A, OUTPUT);
   pinMode(PIN_MOTOR_B, OUTPUT);
   pinMode(PIN_INDICATOR, OUTPUT);
@@ -220,6 +238,7 @@ void setup()
   pinMode(PIN_BTN_STEP, INPUT);
 
   setDS3231aging(DS3231_AGING_A);
+  polarity = readDS3231reg(DS3231_REG_POLARITY) & 0x01;
 
   // To set RTC time: uncomment, upload once, then comment out again.
   // setDS3231time(0, 0, 12, 4, 5, 3, 26);  // 12:00:00, Wed, Mar 5, 2026
@@ -250,22 +269,19 @@ void loop()
 
     if (second == 0 && !pulse_fired && !pulse_busy())
     {
-      start_pulse(polarity, false);
-      polarity = !polarity;
+      fire_pulse(false);
       pulse_fired = true;
     }
   }
   else if (digitalRead(PIN_BTN_ADV) == HIGH && !pulse_busy())
   {
     // ── Manual advance: one step with post-pulse pause ──
-    start_pulse(polarity, true);
-    polarity = !polarity;
+    fire_pulse(true);
   }
   else if (digitalRead(PIN_BTN_STEP) == HIGH && !pulse_busy())
   {
     // ── Single step + reset RTC ──
-    start_pulse(polarity, false);
-    polarity = !polarity;
+    fire_pulse(false);
     setDS3231time(0, 0, 0, 1, 1, 1, 26);
   }
 }
