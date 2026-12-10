@@ -11,12 +11,19 @@ const uint8_t PIN_AUTO_SW  =  5; // auto/manual switch (LOW = auto, connect to G
 const uint8_t PIN_BTN_ADV  =  6; // manual advance button (HIGH = pressed)
 const uint8_t PIN_BTN_STEP =  7; // single step button   (HIGH = pressed)
 
-// DS3231 aging offset — written to register 0x10 on startup.
-// 1 LSB ≈ 0.1 ppm at 25 °C ≈ 8.6 ms/day ≈ 3.15 s/year.
-// +5 ≈ −0.5 ppm → corrects a clock that GAINS ~1 s per 3.3 weeks.
-// −5 ≈ +0.5 ppm → corrects a clock that LOSES ~1 s per 3.3 weeks.
-// Set to 0 to leave the oscillator untouched.
-const int8_t DS3231_AGING_OFFSET = 5; // adjust sign to match your module's drift direction
+// DS3231 aging offset (register 0x10). Positive slows the oscillator,
+// negative speeds it up. The datasheet's 0.1 ppm per LSB holds only for a
+// genuine DS3231SN at 25 °C; clones and the DS3231M can step 3–4× coarser
+// (≈0.37 ppm ≈ 1 s/month per LSB), so one integer value may be too coarse.
+//
+// Fractional trim: each minute the register is set to either A or B so
+// that B is used for DS3231_AGING_B_PERCENT of all minutes. The effective
+// offset is A + (B − A) × percent / 100. To calibrate:
+//   percent ≈ 100 × drift_at_A / (drift_at_A + opposite_drift_at_B)
+// Set the percent to 0 to use A alone.
+const int8_t  DS3231_AGING_A         = -13; // runs slightly slow
+const int8_t  DS3231_AGING_B         = -14; // runs slightly fast
+const uint8_t DS3231_AGING_B_PERCENT =  52; // 0–100
 
 // Timing constants (milliseconds)
 const unsigned long PULSE_MS  = 700; // motor coil energise time
@@ -43,12 +50,57 @@ byte last_sec = 255;      // last observed RTC second
 byte decToBcd(byte val) { return (val / 10 * 16) + (val % 10); }
 byte bcdToDec(byte val) { return (val / 16 * 10) + (val % 16); }
 
-void setDS3231aging(int8_t offset)
+byte readDS3231reg(byte reg)
 {
   Wire.beginTransmission(DS3231_I2C_ADDRESS);
-  Wire.write(0x10);
-  Wire.write((byte)offset);
+  Wire.write(reg);
   Wire.endTransmission();
+  Wire.requestFrom(DS3231_I2C_ADDRESS, 1);
+  return Wire.read();
+}
+
+void writeDS3231reg(byte reg, byte val)
+{
+  Wire.beginTransmission(DS3231_I2C_ADDRESS);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+// A new aging value only reaches the oscillator at the next temperature
+// conversion; force one rather than waiting up to 64 s for the automatic one.
+// When BSY is set a conversion is already running and the next automatic
+// conversion applies the value.
+void forceDS3231conversion()
+{
+  if (readDS3231reg(0x0F) & 0x04) // status: BSY
+    return;
+  writeDS3231reg(0x0E, readDS3231reg(0x0E) | 0x20); // control: CONV
+}
+
+int8_t aging_current = 0;
+uint8_t aging_acc = 0; // Bresenham accumulator for the A/B split
+
+void setDS3231aging(int8_t offset)
+{
+  writeDS3231reg(0x10, (byte)offset);
+  forceDS3231conversion();
+  aging_current = offset;
+}
+
+// Call once per minute: picks A or B so that B is spread evenly over
+// DS3231_AGING_B_PERCENT of the minutes.
+void trim_aging_minute()
+{
+  int8_t want = DS3231_AGING_A;
+  aging_acc += DS3231_AGING_B_PERCENT;
+  if (aging_acc >= 100)
+  {
+    aging_acc -= 100;
+    want = DS3231_AGING_B;
+  }
+  if (want != aging_current)
+    setDS3231aging(want);
 }
 
 void setDS3231time(byte second, byte minute, byte hour,
@@ -167,8 +219,7 @@ void setup()
   pinMode(PIN_BTN_ADV, INPUT);
   pinMode(PIN_BTN_STEP, INPUT);
 
-  if (DS3231_AGING_OFFSET != 0)
-    setDS3231aging(DS3231_AGING_OFFSET);
+  setDS3231aging(DS3231_AGING_A);
 
   // To set RTC time: uncomment, upload once, then comment out again.
   // setDS3231time(0, 0, 12, 4, 5, 3, 26);  // 12:00:00, Wed, Mar 5, 2026
@@ -179,17 +230,20 @@ void loop()
   update_pulse(); // always advance pulse state machine first
   update_blink(); // advance per-second blink state machine
 
+  // The RTC runs in every mode, so the aging trim does too.
+  byte second;
+  readDS3231time(&second);
+  bool new_second = second != last_sec;
+  last_sec = second;
+
+  if (new_second && second == 0)
+    trim_aging_minute();
+
   if (digitalRead(PIN_AUTO_SW) == LOW)
   {
     // ── Automatic mode: pulse motor once per minute at second == 0 ──
-    byte second;
-    readDS3231time(&second);
-
-    if (second != last_sec)
-    {
+    if (new_second)
       start_blink();
-      last_sec = second;
-    }
 
     if (second == 1)
       pulse_fired = false;
